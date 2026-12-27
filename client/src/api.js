@@ -118,6 +118,12 @@ const api = {
   getLedger: (params) => api.get('/ledger', { params }),
   getReconciliationAct: (params) => api.get('/reconciliation-act', { params }),
 
+  // Opening balances
+  getOpeningBalances: () => api.get('/opening-balances'),
+  createOpeningBalance: (data) => api.post('/opening-balances', data),
+  updateOpeningBalance: (id, data) => api.put(`/opening-balances/${id}`, data),
+  deleteOpeningBalance: (id) => api.del(`/opening-balances/${id}`),
+
   // Accounts
   getAccounts: () => api.get('/accounts'),
   createAccount: (data) => api.post('/accounts', data),

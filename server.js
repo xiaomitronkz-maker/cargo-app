@@ -728,6 +728,20 @@ async function initDb() {
     `);
   }
 
+  await query(`
+    CREATE TABLE IF NOT EXISTS opening_balances (
+      id SERIAL PRIMARY KEY,
+      counterparty_type TEXT NOT NULL CHECK(counterparty_type IN ('client','supplier')),
+      counterparty_id INTEGER NOT NULL,
+      date DATE NOT NULL,
+      amount NUMERIC NOT NULL CHECK(amount > 0),
+      comment TEXT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(counterparty_type, counterparty_id)
+    );
+  `);
+
   await cleanupOrphanImportRecords();
 }
 
@@ -2457,19 +2471,44 @@ async function getSupplierOpenDebtDocuments(supplierId, client = pool, excludePa
       WHERE document_type='receipt'
         AND ($2::integer IS NULL OR payment_id<>$2::integer)
       GROUP BY document_id
+    ),
+    opening_payments AS (
+      SELECT document_id AS opening_balance_id, COALESCE(SUM(amount::numeric),0) AS paid
+      FROM payment_allocations_effective
+      WHERE document_type='opening_balance'
+        AND ($2::integer IS NULL OR payment_id<>$2::integer)
+      GROUP BY document_id
+    ),
+    open_documents AS (
+      SELECT
+        rt.receipt_id AS document_id,
+        'receipt'::text AS document_type,
+        rt.date,
+        rt.created_at,
+        rt.total::numeric AS total,
+        COALESCE(rp.paid::numeric,0) AS paid,
+        rt.total::numeric - COALESCE(rp.paid::numeric,0) AS remaining,
+        1 AS type_order
+      FROM receipt_totals rt
+      LEFT JOIN receipt_payments rp ON rp.receipt_id = rt.receipt_id
+      UNION ALL
+      SELECT
+        ob.id AS document_id,
+        'opening_balance'::text AS document_type,
+        ob.date,
+        ob.created_at,
+        ob.amount::numeric AS total,
+        COALESCE(op.paid::numeric,0) AS paid,
+        ob.amount::numeric - COALESCE(op.paid::numeric,0) AS remaining,
+        0 AS type_order
+      FROM opening_balances ob
+      LEFT JOIN opening_payments op ON op.opening_balance_id = ob.id
+      WHERE ob.counterparty_type='supplier' AND ob.counterparty_id=$1
     )
-    SELECT
-      rt.receipt_id AS document_id,
-      'receipt'::text AS document_type,
-      rt.date,
-      rt.created_at,
-      rt.total::numeric AS total,
-      COALESCE(rp.paid::numeric,0) AS paid,
-      rt.total::numeric - COALESCE(rp.paid::numeric,0) AS remaining
-    FROM receipt_totals rt
-    LEFT JOIN receipt_payments rp ON rp.receipt_id = rt.receipt_id
-    WHERE rt.total::numeric - COALESCE(rp.paid::numeric,0) > 0
-    ORDER BY rt.date ASC NULLS LAST, rt.created_at ASC NULLS LAST, rt.receipt_id ASC
+    SELECT document_id, document_type, date, created_at, total, paid, remaining
+    FROM open_documents
+    WHERE remaining > 0
+    ORDER BY date ASC NULLS LAST, type_order ASC, created_at ASC NULLS LAST, document_id ASC
   `, [supplierId, excludePaymentId], client);
 
   return rows.map((row) => ({
@@ -2508,26 +2547,52 @@ async function getClientOpenDebtDocuments(clientId, client = pool, excludePaymen
         AND COALESCE(sd.client_id, s.client_id)=$1
         AND ($2::integer IS NULL OR pae.payment_id<>$2::integer)
       GROUP BY CASE WHEN pae.document_type='sales_document' THEN pae.document_id ELSE -pae.document_id END
+    ),
+    opening_payments AS (
+      SELECT document_id AS opening_balance_id, COALESCE(SUM(amount::numeric),0) AS paid
+      FROM payment_allocations_effective
+      WHERE document_type='opening_balance'
+        AND ($2::integer IS NULL OR payment_id<>$2::integer)
+      GROUP BY document_id
+    ),
+    open_documents AS (
+      SELECT
+        CASE WHEN rt.sales_document_id IS NULL THEN 'sale' ELSE 'sales_document' END::text AS document_type,
+        CASE WHEN rt.sales_document_id IS NULL THEN rt.anchor_sale_id ELSE rt.sales_document_id END AS document_id,
+        rt.anchor_sale_id,
+        rt.date,
+        rt.created_at,
+        rt.total::numeric AS total,
+        COALESCE(rp.paid::numeric,0) AS paid,
+        rt.total::numeric - COALESCE(rp.paid::numeric,0) AS remaining,
+        1 AS type_order
+      FROM receivable_totals rt
+      LEFT JOIN receivable_payments rp ON rp.receivable_group_id = rt.receivable_group_id
+      UNION ALL
+      SELECT
+        'opening_balance'::text AS document_type,
+        ob.id AS document_id,
+        NULL::integer AS anchor_sale_id,
+        ob.date,
+        ob.created_at,
+        ob.amount::numeric AS total,
+        COALESCE(op.paid::numeric,0) AS paid,
+        ob.amount::numeric - COALESCE(op.paid::numeric,0) AS remaining,
+        0 AS type_order
+      FROM opening_balances ob
+      LEFT JOIN opening_payments op ON op.opening_balance_id = ob.id
+      WHERE ob.counterparty_type='client' AND ob.counterparty_id=$1
     )
-    SELECT
-      CASE WHEN rt.sales_document_id IS NULL THEN 'sale' ELSE 'sales_document' END AS document_type,
-      CASE WHEN rt.sales_document_id IS NULL THEN rt.anchor_sale_id ELSE rt.sales_document_id END AS document_id,
-      rt.anchor_sale_id,
-      rt.date,
-      rt.created_at,
-      rt.total::numeric AS total,
-      COALESCE(rp.paid::numeric,0) AS paid,
-      rt.total::numeric - COALESCE(rp.paid::numeric,0) AS remaining
-    FROM receivable_totals rt
-    LEFT JOIN receivable_payments rp ON rp.receivable_group_id = rt.receivable_group_id
-    WHERE rt.total::numeric - COALESCE(rp.paid::numeric,0) > 0
-    ORDER BY rt.date ASC NULLS LAST, rt.created_at ASC NULLS LAST, document_id ASC
+    SELECT document_type, document_id, anchor_sale_id, date, created_at, total, paid, remaining
+    FROM open_documents
+    WHERE remaining > 0
+    ORDER BY date ASC NULLS LAST, type_order ASC, created_at ASC NULLS LAST, document_id ASC
   `, [clientId, excludePaymentId], client);
 
   return rows.map((row) => ({
     ...row,
     document_id: +row.document_id,
-    anchor_sale_id: +row.anchor_sale_id,
+    anchor_sale_id: row.anchor_sale_id == null ? null : +row.anchor_sale_id,
     total: ledgerNumber(row.total),
     paid: ledgerNumber(row.paid),
     remaining: ledgerNumber(row.remaining),
@@ -2560,6 +2625,13 @@ async function getClientPaymentTotal(clientId, client = pool, excludePaymentId =
       WHERE document_type='client_advance'
         AND document_id=$1
         AND ($2::integer IS NULL OR payment_id<>$2::integer)
+      UNION ALL
+      SELECT pae.payment_id AS id, pae.amount::numeric AS amount
+      FROM payment_allocations_effective pae
+      JOIN opening_balances ob ON ob.id = pae.document_id AND ob.counterparty_type='client'
+      WHERE pae.document_type='opening_balance'
+        AND ob.counterparty_id=$1
+        AND ($2::integer IS NULL OR pae.payment_id<>$2::integer)
     ) x
   `, [clientId, excludePaymentId], client);
   return +(row?.total || 0);
@@ -2572,21 +2644,33 @@ async function getClientLedgerBalance(clientId, client = pool) {
     LEFT JOIN sales_documents sd ON sd.id = s.sales_document_id
     WHERE COALESCE(sd.client_id, s.client_id)=$1
   `, [clientId], client))?.total || 0;
+  const openingCharged = +(await get(`
+    SELECT COALESCE(SUM(amount::numeric),0) AS total
+    FROM opening_balances
+    WHERE counterparty_type='client' AND counterparty_id=$1
+  `, [clientId], client))?.total || 0;
   const paid = await getClientPaymentTotal(clientId, client);
-  return ledgerNumber(charged - paid);
+  return ledgerNumber(charged + openingCharged - paid);
 }
 
 async function debtSummaryData(client = pool) {
   const clientBalances = await get(`
     WITH ${activePaymentAllocationsCte()},
     charge_by_client AS (
-      SELECT
-        COALESCE(sd.client_id, s.client_id)::integer AS client_id,
-        COALESCE(SUM(s.total_amount::numeric),0) AS charged
-      FROM sales s
-      LEFT JOIN sales_documents sd ON sd.id = s.sales_document_id
-      WHERE COALESCE(sd.client_id, s.client_id) IS NOT NULL
-      GROUP BY COALESCE(sd.client_id, s.client_id)
+      SELECT client_id, COALESCE(SUM(charged),0) AS charged
+      FROM (
+        SELECT
+          COALESCE(sd.client_id, s.client_id)::integer AS client_id,
+          s.total_amount::numeric AS charged
+        FROM sales s
+        LEFT JOIN sales_documents sd ON sd.id = s.sales_document_id
+        WHERE COALESCE(sd.client_id, s.client_id) IS NOT NULL
+        UNION ALL
+        SELECT ob.counterparty_id::integer AS client_id, ob.amount::numeric AS charged
+        FROM opening_balances ob
+        WHERE ob.counterparty_type='client'
+      ) charges
+      GROUP BY client_id
     ),
     payment_by_client AS (
       SELECT client_id, COALESCE(SUM(amount::numeric),0) AS paid
@@ -2607,6 +2691,14 @@ async function debtSummaryData(client = pool) {
           pae.amount::numeric AS amount
         FROM payment_allocations_effective pae
         WHERE pae.document_type='client_advance'
+        UNION ALL
+        SELECT
+          pae.payment_id AS id,
+          ob.counterparty_id::integer AS client_id,
+          pae.amount::numeric AS amount
+        FROM payment_allocations_effective pae
+        JOIN opening_balances ob ON ob.id = pae.document_id AND ob.counterparty_type='client'
+        WHERE pae.document_type='opening_balance'
       ) x
       GROUP BY client_id
     ),
@@ -2651,6 +2743,17 @@ async function debtSummaryData(client = pool) {
       FROM receipt_totals rt
       LEFT JOIN receipt_payments rp ON rp.receipt_id = rt.id
       WHERE rt.total::numeric - COALESCE(rp.paid::numeric,0) > 0
+      UNION ALL
+      SELECT ob.id, ob.amount::numeric AS total, COALESCE(op.paid,0) AS paid
+      FROM opening_balances ob
+      LEFT JOIN (
+        SELECT document_id, COALESCE(SUM(amount::numeric),0) AS paid
+        FROM payment_allocations_effective
+        WHERE document_type='opening_balance'
+        GROUP BY document_id
+      ) op ON op.document_id = ob.id
+      WHERE ob.counterparty_type='supplier'
+        AND ob.amount::numeric - COALESCE(op.paid::numeric,0) > 0
     ) q
   `, [], client);
 
@@ -3178,8 +3281,61 @@ async function debtsLedgerData(client = pool) {
     GROUP BY pae.payment_id, COALESCE(r.supplier_id, pu.supplier_id)
   `, [], client);
 
-  const customers = buildCounterpartyLedger('customer', customerCharges, customerPayments);
-  const suppliers = buildCounterpartyLedger('supplier', supplierCharges, supplierPayments);
+  const openingCharges = await all(`
+    SELECT
+      ob.id::integer AS source_id,
+      ob.id::integer AS document_id,
+      ob.date::text AS date,
+      ob.created_at::text AS created_at,
+      ob.counterparty_type::text AS counterparty_type,
+      ob.counterparty_id::integer AS counterparty_id,
+      COALESCE(c.name, su.name)::text AS counterparty_name,
+      ob.amount::numeric AS charge,
+      'opening_balance'::text AS kind,
+      'opening_balance'::text AS document_type,
+      'Начальный остаток'::text AS description,
+      ob.comment::text AS comment
+    FROM opening_balances ob
+    LEFT JOIN clients c ON ob.counterparty_type='client' AND c.id = ob.counterparty_id
+    LEFT JOIN suppliers su ON ob.counterparty_type='supplier' AND su.id = ob.counterparty_id
+  `, [], client);
+
+  const openingPayments = await all(`
+    WITH ${activePaymentAllocationsCte()}
+    SELECT
+      pae.payment_id::integer AS source_id,
+      NULL::integer AS document_id,
+      MIN(pae.payment_date)::text AS date,
+      MIN(pae.payment_created_at)::text AS created_at,
+      ob.counterparty_type::text AS counterparty_type,
+      ob.counterparty_id::integer AS counterparty_id,
+      MAX(COALESCE(c.name, su.name))::text AS counterparty_name,
+      COALESCE(SUM(pae.amount::numeric),0) AS payment,
+      COUNT(*)::integer AS allocation_count,
+      'payment'::text AS kind,
+      CASE WHEN ob.counterparty_type='client' THEN 'Оплата клиента' ELSE 'Оплата поставщику' END::text AS description,
+      MIN(pae.payment_comment)::text AS comment,
+      MAX(pae.debt_payment_group_id)::text AS debt_payment_group_id,
+      NULL::timestamp AS cancelled_at,
+      NULL::text AS cancelled_reason
+    FROM payment_allocations_effective pae
+    JOIN opening_balances ob ON ob.id = pae.document_id
+    LEFT JOIN clients c ON ob.counterparty_type='client' AND c.id = ob.counterparty_id
+    LEFT JOIN suppliers su ON ob.counterparty_type='supplier' AND su.id = ob.counterparty_id
+    WHERE pae.document_type='opening_balance'
+    GROUP BY pae.payment_id, ob.counterparty_type, ob.counterparty_id
+  `, [], client);
+
+  const customers = buildCounterpartyLedger(
+    'customer',
+    [...customerCharges, ...openingCharges.filter((row) => row.counterparty_type === 'client')],
+    [...customerPayments, ...openingPayments.filter((row) => row.counterparty_type === 'client')]
+  );
+  const suppliers = buildCounterpartyLedger(
+    'supplier',
+    [...supplierCharges, ...openingCharges.filter((row) => row.counterparty_type === 'supplier')],
+    [...supplierPayments, ...openingPayments.filter((row) => row.counterparty_type === 'supplier')]
+  );
   const closed = [...customers, ...suppliers]
     .filter((row) => Math.abs(row.balance) < 0.01 && (row.total_charged > 0 || row.total_paid > 0))
     .sort((a, b) => (b.last_operation_date || '').localeCompare(a.last_operation_date || ''));
@@ -5584,24 +5740,25 @@ app.post('/api/debts/pay', async (req, res) => {
         if (!(part > 0)) continue;
 
         if (entityType === 'supplier') {
+          const supplierDocumentType = document.document_type === 'opening_balance' ? 'opening_balance' : 'receipt';
           await query(`
             INSERT INTO payment_allocations(payment_id,document_type,document_id,amount)
             VALUES($1,$2,$3,$4)
-          `, [payment.id, 'receipt', document.document_id, part], client);
+          `, [payment.id, supplierDocumentType, document.document_id, part], client);
           allocations.push({
-            document_type: 'receipt',
+            document_type: supplierDocumentType,
             document_id: document.document_id,
             amount: part,
             paid_amount: ledgerNumber(+(document.paid || 0) + part),
             debt: ledgerNumber(+(document.remaining || 0) - part),
           });
-        } else if (document.document_type === 'sales_document') {
+        } else if (document.document_type === 'sales_document' || document.document_type === 'opening_balance') {
           await query(`
             INSERT INTO payment_allocations(payment_id,document_type,document_id,amount)
             VALUES($1,$2,$3,$4)
-          `, [payment.id, 'sales_document', document.document_id, part], client);
+          `, [payment.id, document.document_type, document.document_id, part], client);
           allocations.push({
-            document_type: 'sales_document',
+            document_type: document.document_type,
             document_id: document.document_id,
             amount: part,
             paid_amount: ledgerNumber(+(document.paid || 0) + part),
@@ -5941,6 +6098,37 @@ app.get('/api/debts', async (req, res) => {
       FROM receipt_totals rt
       LEFT JOIN receipt_payments rp ON rp.receipt_id = rt.receipt_id
       WHERE rt.total::numeric - COALESCE(rp.paid::numeric,0) > 0
+      UNION ALL
+      SELECT
+        CASE WHEN ob.counterparty_type='client' THEN 'receivable' ELSE 'payable' END AS type,
+        ob.id AS id,
+        ob.date,
+        CASE WHEN ob.counterparty_type='client' THEN ob.counterparty_id ELSE NULL::INTEGER END AS client_id,
+        c.name AS client_name,
+        NULL::INTEGER AS marking_id,
+        NULL::TEXT AS marking,
+        CASE WHEN ob.counterparty_type='supplier' THEN ob.counterparty_id ELSE NULL::INTEGER END AS supplier_id,
+        su.name AS supplier_name,
+        NULL::INTEGER AS product_id,
+        NULL::TEXT AS product_name,
+        ob.amount::numeric AS amount,
+        COALESCE(op.paid::numeric,0) AS paid_amount,
+        ob.amount::numeric - COALESCE(op.paid::numeric,0) AS debt,
+        ob.comment AS notes,
+        ob.amount::numeric AS total,
+        COALESCE(op.paid::numeric,0) AS paid,
+        'Начальный остаток' AS document_label,
+        ob.created_at::timestamp AS created_at
+      FROM opening_balances ob
+      LEFT JOIN clients c ON ob.counterparty_type='client' AND c.id = ob.counterparty_id
+      LEFT JOIN suppliers su ON ob.counterparty_type='supplier' AND su.id = ob.counterparty_id
+      LEFT JOIN (
+        SELECT document_id, COALESCE(SUM(amount::numeric),0) AS paid
+        FROM payment_allocations_effective
+        WHERE document_type='opening_balance'
+        GROUP BY document_id
+      ) op ON op.document_id = ob.id
+      WHERE ob.amount::numeric - COALESCE(op.paid::numeric,0) > 0
     ) q
     ORDER BY date DESC, created_at DESC
   `);
@@ -5951,16 +6139,20 @@ app.get('/api/debts/by-suppliers', async (req, res) => {
   res.json(await all(`
     WITH ${activePaymentAllocationsCte()},
     receipt_totals AS (
-      SELECT r.id, r.supplier_id, COALESCE(SUM(p.total_cost::numeric),0) AS total
+      SELECT 'receipt:' || r.id AS id, r.supplier_id, COALESCE(SUM(p.total_cost::numeric),0) AS total
       FROM receipts r
       JOIN purchases p ON p.receipt_id = r.id
       GROUP BY r.id, r.supplier_id
+      UNION ALL
+      SELECT 'opening_balance:' || ob.id AS id, ob.counterparty_id AS supplier_id, ob.amount::numeric AS total
+      FROM opening_balances ob
+      WHERE ob.counterparty_type='supplier'
     ),
     receipt_payments AS (
-      SELECT document_id AS receipt_id, COALESCE(SUM(amount::numeric),0) AS paid
+      SELECT document_type || ':' || document_id AS receipt_id, COALESCE(SUM(amount::numeric),0) AS paid
       FROM payment_allocations_effective
-      WHERE document_type='receipt'
-      GROUP BY document_id
+      WHERE document_type IN ('receipt','opening_balance')
+      GROUP BY document_type, document_id
     )
     SELECT s.id, s.name, COALESCE(SUM(rt.total::numeric - COALESCE(rp.paid::numeric,0)),0) AS debt
     FROM suppliers s
@@ -5974,6 +6166,198 @@ app.get('/api/debts/by-suppliers', async (req, res) => {
 
 app.get('/api/debts/summary', async (req, res) => {
   res.json(await debtSummaryData());
+});
+
+// Opening balances: debts that existed on the start date, entered per client or supplier.
+// They are not sales or receipts, so they never touch revenue, cost, stock or cash.
+async function getOpeningBalancePaid(openingBalanceId, client = pool) {
+  const row = await get(`
+    WITH ${activePaymentAllocationsCte()}
+    SELECT COALESCE(SUM(amount::numeric),0) AS paid, COUNT(*)::int AS count
+    FROM payment_allocations_effective
+    WHERE document_type='opening_balance' AND document_id=$1
+  `, [+openingBalanceId], client);
+  return { paid: ledgerNumber(row?.paid), count: +(row?.count || 0) };
+}
+
+function parseOpeningBalanceBody(body = {}) {
+  const counterpartyType = String(body.counterparty_type || '').trim();
+  const counterpartyId = +body.counterparty_id;
+  const amount = ledgerNumber(body.amount);
+  const date = String(body.date || '').trim();
+  const comment = String(body.comment || '').trim() || null;
+  if (!['client', 'supplier'].includes(counterpartyType)) throw httpError('Выберите тип: клиент или поставщик');
+  if (!Number.isInteger(counterpartyId) || counterpartyId <= 0) throw httpError('Выберите клиента или поставщика');
+  if (!(amount > 0)) throw httpError('Сумма должна быть больше 0');
+  if (!isStrictIsoDate(date)) throw httpError('Дата должна быть существующей датой в формате ГГГГ-ММ-ДД');
+  return { counterpartyType, counterpartyId, amount, date, comment };
+}
+
+async function getOpeningBalanceCounterparty(counterpartyType, counterpartyId, client = pool) {
+  const table = counterpartyType === 'client' ? 'clients' : 'suppliers';
+  const row = await get(`SELECT id,name FROM ${table} WHERE id=$1`, [+counterpartyId], client);
+  if (!row) throw httpError(counterpartyType === 'client' ? 'Клиент не найден' : 'Поставщик не найден', 404);
+  return row;
+}
+
+app.get('/api/opening-balances', async (req, res) => {
+  try {
+    const rows = await all(`
+      WITH ${activePaymentAllocationsCte()},
+      opening_payments AS (
+        SELECT document_id, COALESCE(SUM(amount::numeric),0) AS paid, COUNT(*)::int AS payments_count
+        FROM payment_allocations_effective
+        WHERE document_type='opening_balance'
+        GROUP BY document_id
+      )
+      SELECT
+        ob.id,
+        ob.counterparty_type,
+        ob.counterparty_id,
+        COALESCE(c.name, su.name) AS counterparty_name,
+        ob.date::text AS date,
+        ob.amount::numeric AS amount,
+        COALESCE(op.paid::numeric,0) AS paid,
+        ob.amount::numeric - COALESCE(op.paid::numeric,0) AS remaining,
+        COALESCE(op.payments_count,0)::int AS payments_count,
+        ob.comment,
+        ob.created_at,
+        ob.updated_at
+      FROM opening_balances ob
+      LEFT JOIN clients c ON ob.counterparty_type='client' AND c.id = ob.counterparty_id
+      LEFT JOIN suppliers su ON ob.counterparty_type='supplier' AND su.id = ob.counterparty_id
+      LEFT JOIN opening_payments op ON op.document_id = ob.id
+      ORDER BY ob.counterparty_type, COALESCE(c.name, su.name), ob.id
+    `);
+    res.json(rows.map((row) => ({
+      ...row,
+      amount: ledgerNumber(row.amount),
+      paid: ledgerNumber(row.paid),
+      remaining: ledgerNumber(row.remaining),
+    })));
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/opening-balances', async (req, res) => {
+  try {
+    const data = parseOpeningBalanceBody(req.body);
+    const created = await withTx(async (client) => {
+      const counterparty = await getOpeningBalanceCounterparty(data.counterpartyType, data.counterpartyId, client);
+      const existing = await get(
+        'SELECT id FROM opening_balances WHERE counterparty_type=$1 AND counterparty_id=$2',
+        [data.counterpartyType, data.counterpartyId],
+        client
+      );
+      if (existing) throw httpError('Начальный остаток для этого контрагента уже есть. Измените существующий.', 409);
+      const row = await get(`
+        INSERT INTO opening_balances(counterparty_type,counterparty_id,date,amount,comment)
+        VALUES($1,$2,$3,$4,$5)
+        RETURNING id,counterparty_type,counterparty_id,date::text AS date,amount,comment
+      `, [data.counterpartyType, data.counterpartyId, data.date, data.amount, data.comment], client);
+      await logOperation(client, {
+        action: 'opening_balance_created',
+        entity_type: 'opening_balance',
+        entity_id: row.id,
+        entity_label: `Начальный остаток: ${counterparty.name}`,
+        amount: data.amount,
+        currency: 'USD',
+        description: data.counterpartyType === 'client' ? 'Начальный долг клиента' : 'Начальный долг поставщику',
+        meta: { counterparty_type: data.counterpartyType, counterparty_id: data.counterpartyId, date: data.date, comment: data.comment },
+      });
+      return row;
+    });
+    res.json({ ...created, amount: ledgerNumber(created.amount) });
+  } catch (e) {
+    res.status(e.statusCode || 400).json({ error: e.message });
+  }
+});
+
+app.put('/api/opening-balances/:id', async (req, res) => {
+  const id = +req.params.id;
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Начальный остаток не найден' });
+  try {
+    const data = parseOpeningBalanceBody(req.body);
+    const updated = await withTx(async (client) => {
+      const current = await get('SELECT * FROM opening_balances WHERE id=$1 FOR UPDATE', [id], client);
+      if (!current) throw httpError('Начальный остаток не найден', 404);
+      const { paid, count } = await getOpeningBalancePaid(id, client);
+      const counterpartyChanged = current.counterparty_type !== data.counterpartyType || +current.counterparty_id !== data.counterpartyId;
+      if (counterpartyChanged && count > 0) {
+        throw httpError('По этому остатку уже есть оплаты, поэтому контрагента сменить нельзя. Отмените оплаты в «Платежах» или удалите их сначала.');
+      }
+      if (data.amount < paid - 0.009) {
+        throw httpError(`Сумма меньше уже оплаченного ($${paid.toFixed(2)}). Сначала отмените лишние оплаты в «Платежах».`);
+      }
+      const counterparty = await getOpeningBalanceCounterparty(data.counterpartyType, data.counterpartyId, client);
+      if (counterpartyChanged) {
+        const duplicate = await get(
+          'SELECT id FROM opening_balances WHERE counterparty_type=$1 AND counterparty_id=$2 AND id<>$3',
+          [data.counterpartyType, data.counterpartyId, id],
+          client
+        );
+        if (duplicate) throw httpError('Начальный остаток для этого контрагента уже есть.', 409);
+      }
+      const row = await get(`
+        UPDATE opening_balances
+        SET counterparty_type=$1, counterparty_id=$2, date=$3, amount=$4, comment=$5, updated_at=CURRENT_TIMESTAMP
+        WHERE id=$6
+        RETURNING id,counterparty_type,counterparty_id,date::text AS date,amount,comment
+      `, [data.counterpartyType, data.counterpartyId, data.date, data.amount, data.comment, id], client);
+      await logOperation(client, {
+        action: 'opening_balance_updated',
+        entity_type: 'opening_balance',
+        entity_id: id,
+        entity_label: `Начальный остаток: ${counterparty.name}`,
+        amount: data.amount,
+        currency: 'USD',
+        description: 'Изменён начальный остаток',
+        meta: {
+          before: {
+            counterparty_type: current.counterparty_type,
+            counterparty_id: +current.counterparty_id,
+            date: current.date instanceof Date ? current.date.toISOString().slice(0, 10) : current.date,
+            amount: ledgerNumber(current.amount),
+            comment: current.comment,
+          },
+          after: { counterparty_type: data.counterpartyType, counterparty_id: data.counterpartyId, date: data.date, amount: data.amount, comment: data.comment },
+          paid,
+        },
+      });
+      return row;
+    });
+    res.json({ ...updated, amount: ledgerNumber(updated.amount) });
+  } catch (e) {
+    res.status(e.statusCode || 400).json({ error: e.message });
+  }
+});
+
+app.delete('/api/opening-balances/:id', async (req, res) => {
+  const id = +req.params.id;
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Начальный остаток не найден' });
+  try {
+    await withTx(async (client) => {
+      const current = await get('SELECT * FROM opening_balances WHERE id=$1 FOR UPDATE', [id], client);
+      if (!current) throw httpError('Начальный остаток не найден', 404);
+      const { count } = await getOpeningBalancePaid(id, client);
+      if (count > 0) throw httpError('По этому остатку есть оплаты. Сначала отмените их в «Платежах».');
+      await query('DELETE FROM opening_balances WHERE id=$1', [id], client);
+      await logOperation(client, {
+        action: 'opening_balance_deleted',
+        entity_type: 'opening_balance',
+        entity_id: id,
+        entity_label: 'Начальный остаток',
+        amount: ledgerNumber(current.amount),
+        currency: 'USD',
+        description: 'Удалён начальный остаток',
+        meta: { counterparty_type: current.counterparty_type, counterparty_id: +current.counterparty_id },
+      });
+    });
+    res.json({ success: true });
+  } catch (e) {
+    res.status(e.statusCode || 400).json({ error: e.message });
+  }
 });
 
 // Payments
@@ -6141,9 +6525,11 @@ app.put('/api/payments/:id', async (req, res) => {
           if (remainingPayment <= 0.009) break;
           const part = ledgerNumber(Math.min(remainingPayment, +(document.remaining || 0)));
           if (!(part > 0)) continue;
-          const documentType = isSupplier
-            ? 'receipt'
-            : (document.document_type === 'sales_document' ? 'sales_document' : 'sale');
+          const documentType = document.document_type === 'opening_balance'
+            ? 'opening_balance'
+            : isSupplier
+              ? 'receipt'
+              : (document.document_type === 'sales_document' ? 'sales_document' : 'sale');
           await query(`
             INSERT INTO payment_allocations(payment_id,document_type,document_id,amount)
             VALUES($1,$2,$3,$4)
@@ -6911,19 +7297,33 @@ app.get('/api/audit', async (req, res) => {
   const ownerContributionTotal = +(ownerContributionRow?.total || 0);
   const ownerWithdrawalTotal = +(ownerWithdrawalRow?.total || 0);
   const ownerCapitalTotal = ownerContributionTotal - ownerWithdrawalTotal;
+  const openingBalancesRow = await get(`
+    SELECT
+      COALESCE(SUM(amount::numeric) FILTER (WHERE counterparty_type='client'),0) AS client_total,
+      COALESCE(SUM(amount::numeric) FILTER (WHERE counterparty_type='supplier'),0) AS supplier_total
+    FROM opening_balances
+  `);
+  const openingClientTotal = +(openingBalancesRow?.client_total || 0);
+  const openingSupplierTotal = +(openingBalancesRow?.supplier_total || 0);
+  // Opening debts are starting capital, not profit: receivables add to it, payables reduce it.
+  const openingBalancesNet = openingClientTotal - openingSupplierTotal;
   const supplierBySuppliers = await get(`
     WITH ${activePaymentAllocationsCte()},
     receipt_totals AS (
-      SELECT r.id, r.supplier_id, COALESCE(SUM(p.total_cost::numeric),0) AS total
+      SELECT 'receipt:' || r.id AS id, r.supplier_id, COALESCE(SUM(p.total_cost::numeric),0) AS total
       FROM receipts r
       JOIN purchases p ON p.receipt_id = r.id
       GROUP BY r.id, r.supplier_id
+      UNION ALL
+      SELECT 'opening_balance:' || ob.id AS id, ob.counterparty_id AS supplier_id, ob.amount::numeric AS total
+      FROM opening_balances ob
+      WHERE ob.counterparty_type='supplier'
     ),
     receipt_payments AS (
-      SELECT document_id AS receipt_id, COALESCE(SUM(amount::numeric),0) AS paid
+      SELECT document_type || ':' || document_id AS receipt_id, COALESCE(SUM(amount::numeric),0) AS paid
       FROM payment_allocations_effective
-      WHERE document_type='receipt'
-      GROUP BY document_id
+      WHERE document_type IN ('receipt','opening_balance')
+      GROUP BY document_type, document_id
     ),
     supplier_debts AS (
       SELECT s.id, COALESCE(SUM(rt.total::numeric - COALESCE(rp.paid::numeric,0)),0) AS debt
@@ -6956,11 +7356,13 @@ app.get('/api/audit', async (req, res) => {
     + (+(debtSummary.receivable?.total || 0))
     - (+(debtSummary.payable?.total || 0))
     - (+(profit.profit || 0))
-    - ownerCapitalTotal;
+    - ownerCapitalTotal
+    - openingBalancesNet;
   const legacyImpliedProfit = accountsTotal
     + (+(debtSummary.receivable?.total || 0))
     - (+(debtSummary.payable?.total || 0))
-    - ownerCapitalTotal;
+    - ownerCapitalTotal
+    - openingBalancesNet;
   const reportedProfit = +(profit.profit || 0);
   const legacyProfitDifference = reportedProfit - legacyImpliedProfit;
   const purchasesTotal = +(purchasesTotalRow?.total || 0);
@@ -6987,6 +7389,11 @@ app.get('/api/audit', async (req, res) => {
   const supplierBySuppliersDifference = supplierSummaryTotal - supplierBySuppliersTotal;
 
   res.json({
+    opening_balances: {
+      client_total: ledgerNumber(openingClientTotal),
+      supplier_total: ledgerNumber(openingSupplierTotal),
+      net: ledgerNumber(openingBalancesNet),
+    },
     payments_vs_transactions: {
       payments_total: paymentsTotal,
       transactions_total: paymentTransactionsTotal,
@@ -7050,7 +7457,7 @@ app.get('/api/audit', async (req, res) => {
         : 'Проверьте legacy payments, cancelled payments или allocation-aware расчёт поставщиков.',
     },
     proposed_control_formula: {
-      formula: 'cash + receivable + inventory_asset - payable - ownerCapital - manual_balance_adjustments',
+      formula: 'cash + receivable + inventory_asset - payable - ownerCapital - opening_balances_net - manual_balance_adjustments',
       cash: accountsTotal,
       receivable: +(debtSummary.receivable?.total || 0),
       payable: +(debtSummary.payable?.total || 0),
@@ -7074,7 +7481,7 @@ app.get('/api/audit', async (req, res) => {
       reported_profit: reportedProfit,
       implied_profit: impliedProfit,
       profit_difference: profitDifference,
-      formula: 'cash + receivable + inventory_asset - payable - ownerCapital - manual_balance_adjustments',
+      formula: 'cash + receivable + inventory_asset - payable - ownerCapital - opening_balances_net - manual_balance_adjustments',
       status: profitReconciliationStatus,
       diagnostic_bridge: {
         inventory_cost_gap: {

@@ -25,6 +25,7 @@ const NAV = [
     { path: '/money-assets', icon: '◇', label: 'Активы' },
     { path: '/liabilities', icon: '◆', label: 'Обязательства' },
     { path: '/debts', icon: '◌', label: 'Долги' },
+    { path: '/opening-balances', icon: '⊙', label: 'Начальные остатки' },
     { path: '/payments', icon: '◍', label: 'Платежи' },
     { path: '/ledger', icon: '≡', label: 'Акт сверки' },
     { path: '/operation-logs', icon: '≣', label: 'Журнал операций' },
