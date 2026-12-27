@@ -731,15 +731,30 @@ async function initDb() {
   await query(`
     CREATE TABLE IF NOT EXISTS opening_balances (
       id SERIAL PRIMARY KEY,
-      counterparty_type TEXT NOT NULL CHECK(counterparty_type IN ('client','supplier')),
+      counterparty_type TEXT NOT NULL CHECK(counterparty_type IN ('client','supplier','account')),
       counterparty_id INTEGER NOT NULL,
+      direction TEXT NOT NULL DEFAULT 'receivable' CHECK(direction IN ('receivable','payable')),
       date DATE NOT NULL,
       amount NUMERIC NOT NULL CHECK(amount > 0),
       comment TEXT,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE(counterparty_type, counterparty_id)
+      transaction_id INTEGER,
+      UNIQUE(counterparty_type, counterparty_id),
+      CHECK(
+        counterparty_type='client'
+        OR (counterparty_type='supplier' AND direction='payable')
+        OR (counterparty_type='account' AND direction='receivable')
+      )
     );
+    -- receivable: they owe us (client debt) or money in a cash account;
+    -- payable: we owe them (supplier debt or client advance).
+    -- A cash account's opening balance is kept as an owner_contribution transaction (transaction_id),
+    -- so every cash balance and the audit see it as starting capital.
+    ALTER TABLE opening_balances ADD COLUMN IF NOT EXISTS direction TEXT;
+    UPDATE opening_balances
+    SET direction = CASE WHEN counterparty_type='supplier' THEN 'payable' ELSE 'receivable' END
+    WHERE direction IS NULL;
   `);
 
   await cleanupOrphanImportRecords();
@@ -2581,7 +2596,7 @@ async function getClientOpenDebtDocuments(clientId, client = pool, excludePaymen
         0 AS type_order
       FROM opening_balances ob
       LEFT JOIN opening_payments op ON op.opening_balance_id = ob.id
-      WHERE ob.counterparty_type='client' AND ob.counterparty_id=$1
+      WHERE ob.counterparty_type='client' AND ob.direction='receivable' AND ob.counterparty_id=$1
     )
     SELECT document_type, document_id, anchor_sale_id, date, created_at, total, paid, remaining
     FROM open_documents
@@ -2645,7 +2660,7 @@ async function getClientLedgerBalance(clientId, client = pool) {
     WHERE COALESCE(sd.client_id, s.client_id)=$1
   `, [clientId], client))?.total || 0;
   const openingCharged = +(await get(`
-    SELECT COALESCE(SUM(amount::numeric),0) AS total
+    SELECT COALESCE(SUM(CASE WHEN direction='payable' THEN -amount::numeric ELSE amount::numeric END),0) AS total
     FROM opening_balances
     WHERE counterparty_type='client' AND counterparty_id=$1
   `, [clientId], client))?.total || 0;
@@ -2666,7 +2681,9 @@ async function debtSummaryData(client = pool) {
         LEFT JOIN sales_documents sd ON sd.id = s.sales_document_id
         WHERE COALESCE(sd.client_id, s.client_id) IS NOT NULL
         UNION ALL
-        SELECT ob.counterparty_id::integer AS client_id, ob.amount::numeric AS charged
+        SELECT
+          ob.counterparty_id::integer AS client_id,
+          CASE WHEN ob.direction='payable' THEN -ob.amount::numeric ELSE ob.amount::numeric END AS charged
         FROM opening_balances ob
         WHERE ob.counterparty_type='client'
       ) charges
@@ -3298,6 +3315,32 @@ async function debtsLedgerData(client = pool) {
     FROM opening_balances ob
     LEFT JOIN clients c ON ob.counterparty_type='client' AND c.id = ob.counterparty_id
     LEFT JOIN suppliers su ON ob.counterparty_type='supplier' AND su.id = ob.counterparty_id
+    WHERE ob.counterparty_type IN ('client','supplier')
+      AND NOT (ob.counterparty_type='client' AND ob.direction='payable')
+  `, [], client);
+
+  // A client advance on the start date is money the client had already given us,
+  // so in the ledger it reads like a payment, not a charge.
+  const openingAdvances = await all(`
+    SELECT
+      ob.id::integer AS source_id,
+      NULL::integer AS document_id,
+      ob.date::text AS date,
+      ob.created_at::text AS created_at,
+      ob.counterparty_type::text AS counterparty_type,
+      ob.counterparty_id::integer AS counterparty_id,
+      c.name::text AS counterparty_name,
+      ob.amount::numeric AS payment,
+      1::integer AS allocation_count,
+      'payment'::text AS kind,
+      'Начальный остаток: аванс клиента'::text AS description,
+      ob.comment::text AS comment,
+      ('opening-advance-' || ob.id)::text AS debt_payment_group_id,
+      NULL::timestamp AS cancelled_at,
+      NULL::text AS cancelled_reason
+    FROM opening_balances ob
+    LEFT JOIN clients c ON c.id = ob.counterparty_id
+    WHERE ob.counterparty_type='client' AND ob.direction='payable'
   `, [], client);
 
   const openingPayments = await all(`
@@ -3329,7 +3372,7 @@ async function debtsLedgerData(client = pool) {
   const customers = buildCounterpartyLedger(
     'customer',
     [...customerCharges, ...openingCharges.filter((row) => row.counterparty_type === 'client')],
-    [...customerPayments, ...openingPayments.filter((row) => row.counterparty_type === 'client')]
+    [...customerPayments, ...openingPayments.filter((row) => row.counterparty_type === 'client'), ...openingAdvances]
   );
   const suppliers = buildCounterpartyLedger(
     'supplier',
@@ -6129,6 +6172,8 @@ app.get('/api/debts', async (req, res) => {
         GROUP BY document_id
       ) op ON op.document_id = ob.id
       WHERE ob.amount::numeric - COALESCE(op.paid::numeric,0) > 0
+        AND ob.counterparty_type IN ('client','supplier')
+        AND NOT (ob.counterparty_type='client' AND ob.direction='payable')
     ) q
     ORDER BY date DESC, created_at DESC
   `);
@@ -6183,21 +6228,64 @@ async function getOpeningBalancePaid(openingBalanceId, client = pool) {
 function parseOpeningBalanceBody(body = {}) {
   const counterpartyType = String(body.counterparty_type || '').trim();
   const counterpartyId = +body.counterparty_id;
+  const direction = counterpartyType === 'supplier'
+    ? 'payable'
+    : counterpartyType === 'account'
+      ? 'receivable'
+      : (String(body.direction || 'receivable').trim() === 'payable' ? 'payable' : 'receivable');
   const amount = ledgerNumber(body.amount);
   const date = String(body.date || '').trim();
   const comment = String(body.comment || '').trim() || null;
-  if (!['client', 'supplier'].includes(counterpartyType)) throw httpError('Выберите тип: клиент или поставщик');
-  if (!Number.isInteger(counterpartyId) || counterpartyId <= 0) throw httpError('Выберите клиента или поставщика');
+  if (!['client', 'supplier', 'account'].includes(counterpartyType)) throw httpError('Выберите тип: клиент, поставщик или касса');
+  if (!Number.isInteger(counterpartyId) || counterpartyId <= 0) throw httpError('Выберите клиента, поставщика или кассу');
   if (!(amount > 0)) throw httpError('Сумма должна быть больше 0');
   if (!isStrictIsoDate(date)) throw httpError('Дата должна быть существующей датой в формате ГГГГ-ММ-ДД');
-  return { counterpartyType, counterpartyId, amount, date, comment };
+  return { counterpartyType, counterpartyId, direction, amount, date, comment };
 }
 
 async function getOpeningBalanceCounterparty(counterpartyType, counterpartyId, client = pool) {
-  const table = counterpartyType === 'client' ? 'clients' : 'suppliers';
+  const table = { client: 'clients', supplier: 'suppliers', account: 'accounts' }[counterpartyType];
+  if (!table) throw httpError('Неизвестный тип начального остатка');
   const row = await get(`SELECT id,name FROM ${table} WHERE id=$1`, [+counterpartyId], client);
-  if (!row) throw httpError(counterpartyType === 'client' ? 'Клиент не найден' : 'Поставщик не найден', 404);
+  const notFound = { client: 'Клиент не найден', supplier: 'Поставщик не найден', account: 'Касса не найдена' }[counterpartyType];
+  if (!row) throw httpError(notFound, 404);
   return row;
+}
+
+function openingBalanceDescription(counterpartyType, direction) {
+  if (counterpartyType === 'account') return 'Начальный остаток кассы';
+  if (counterpartyType === 'supplier') return 'Начальный долг поставщику';
+  return direction === 'payable' ? 'Начальный аванс клиента' : 'Начальный долг клиента';
+}
+
+// Cash opening balance lives as an owner_contribution transaction, so all cash balances include it.
+async function upsertOpeningCashTransaction(openingBalance, { accountId, amount, date, comment }, client) {
+  const text = comment ? `Начальный остаток кассы: ${comment}` : 'Начальный остаток кассы';
+  if (openingBalance.transaction_id) {
+    const updated = await get(`
+      UPDATE transactions
+      SET type='owner_contribution', amount=$1, account_from_id=NULL, account_to_id=$2, date=$3, comment=$4,
+          related_type='opening_balance', related_id=$5
+      WHERE id=$6
+      RETURNING id
+    `, [amount, accountId, date, text, +openingBalance.id, +openingBalance.transaction_id], client);
+    if (updated) return updated.id;
+  }
+  const created = await get(`
+    INSERT INTO transactions(type,amount,account_to_id,date,comment,related_type,related_id)
+    VALUES('owner_contribution',$1,$2,$3,$4,'opening_balance',$5)
+    RETURNING id
+  `, [amount, accountId, date, text, +openingBalance.id], client);
+  await query('UPDATE opening_balances SET transaction_id=$1 WHERE id=$2', [created.id, +openingBalance.id], client);
+  return created.id;
+}
+
+async function assertCashNotNegative(accountId, delta, client) {
+  if (delta >= 0) return;
+  const balance = await getAccountBalance(+accountId, client);
+  if (balance + delta < -0.009) {
+    throw httpError(`Из кассы уже потрачено больше: остаток кассы станет $${(balance + delta).toFixed(2)}. Сначала проверьте расходы по этой кассе.`);
+  }
 }
 
 app.get('/api/opening-balances', async (req, res) => {
@@ -6214,7 +6302,8 @@ app.get('/api/opening-balances', async (req, res) => {
         ob.id,
         ob.counterparty_type,
         ob.counterparty_id,
-        COALESCE(c.name, su.name) AS counterparty_name,
+        ob.direction,
+        COALESCE(c.name, su.name, a.name) AS counterparty_name,
         ob.date::text AS date,
         ob.amount::numeric AS amount,
         COALESCE(op.paid::numeric,0) AS paid,
@@ -6226,8 +6315,9 @@ app.get('/api/opening-balances', async (req, res) => {
       FROM opening_balances ob
       LEFT JOIN clients c ON ob.counterparty_type='client' AND c.id = ob.counterparty_id
       LEFT JOIN suppliers su ON ob.counterparty_type='supplier' AND su.id = ob.counterparty_id
+      LEFT JOIN accounts a ON ob.counterparty_type='account' AND a.id = ob.counterparty_id
       LEFT JOIN opening_payments op ON op.document_id = ob.id
-      ORDER BY ob.counterparty_type, COALESCE(c.name, su.name), ob.id
+      ORDER BY ob.counterparty_type, COALESCE(c.name, su.name, a.name), ob.id
     `);
     res.json(rows.map((row) => ({
       ...row,
@@ -6252,10 +6342,18 @@ app.post('/api/opening-balances', async (req, res) => {
       );
       if (existing) throw httpError('Начальный остаток для этого контрагента уже есть. Измените существующий.', 409);
       const row = await get(`
-        INSERT INTO opening_balances(counterparty_type,counterparty_id,date,amount,comment)
-        VALUES($1,$2,$3,$4,$5)
-        RETURNING id,counterparty_type,counterparty_id,date::text AS date,amount,comment
-      `, [data.counterpartyType, data.counterpartyId, data.date, data.amount, data.comment], client);
+        INSERT INTO opening_balances(counterparty_type,counterparty_id,direction,date,amount,comment)
+        VALUES($1,$2,$3,$4,$5,$6)
+        RETURNING id,counterparty_type,counterparty_id,direction,date::text AS date,amount,comment
+      `, [data.counterpartyType, data.counterpartyId, data.direction, data.date, data.amount, data.comment], client);
+      if (data.counterpartyType === 'account') {
+        row.transaction_id = await upsertOpeningCashTransaction(row, {
+          accountId: data.counterpartyId,
+          amount: data.amount,
+          date: data.date,
+          comment: data.comment,
+        }, client);
+      }
       await logOperation(client, {
         action: 'opening_balance_created',
         entity_type: 'opening_balance',
@@ -6263,8 +6361,8 @@ app.post('/api/opening-balances', async (req, res) => {
         entity_label: `Начальный остаток: ${counterparty.name}`,
         amount: data.amount,
         currency: 'USD',
-        description: data.counterpartyType === 'client' ? 'Начальный долг клиента' : 'Начальный долг поставщику',
-        meta: { counterparty_type: data.counterpartyType, counterparty_id: data.counterpartyId, date: data.date, comment: data.comment },
+        description: openingBalanceDescription(data.counterpartyType, data.direction),
+        meta: { counterparty_type: data.counterpartyType, counterparty_id: data.counterpartyId, direction: data.direction, date: data.date, comment: data.comment },
       });
       return row;
     });
@@ -6282,10 +6380,25 @@ app.put('/api/opening-balances/:id', async (req, res) => {
     const updated = await withTx(async (client) => {
       const current = await get('SELECT * FROM opening_balances WHERE id=$1 FOR UPDATE', [id], client);
       if (!current) throw httpError('Начальный остаток не найден', 404);
+      const isCash = current.counterparty_type === 'account';
+      if (isCash !== (data.counterpartyType === 'account')) {
+        throw httpError('Остаток кассы и долг нельзя превратить друг в друга. Удалите запись и создайте новую.');
+      }
+      if (isCash) {
+        const oldAmount = ledgerNumber(current.amount);
+        if (+current.counterparty_id === data.counterpartyId) {
+          await assertCashNotNegative(data.counterpartyId, data.amount - oldAmount, client);
+        } else {
+          await assertCashNotNegative(+current.counterparty_id, -oldAmount, client);
+        }
+      }
       const { paid, count } = await getOpeningBalancePaid(id, client);
       const counterpartyChanged = current.counterparty_type !== data.counterpartyType || +current.counterparty_id !== data.counterpartyId;
       if (counterpartyChanged && count > 0) {
         throw httpError('По этому остатку уже есть оплаты, поэтому контрагента сменить нельзя. Отмените оплаты в «Платежах» или удалите их сначала.');
+      }
+      if (current.direction !== data.direction && count > 0) {
+        throw httpError('По этому остатку уже есть оплаты, поэтому долг нельзя превратить в аванс. Сначала отмените оплаты в «Платежах».');
       }
       if (data.amount < paid - 0.009) {
         throw httpError(`Сумма меньше уже оплаченного ($${paid.toFixed(2)}). Сначала отмените лишние оплаты в «Платежах».`);
@@ -6301,10 +6414,18 @@ app.put('/api/opening-balances/:id', async (req, res) => {
       }
       const row = await get(`
         UPDATE opening_balances
-        SET counterparty_type=$1, counterparty_id=$2, date=$3, amount=$4, comment=$5, updated_at=CURRENT_TIMESTAMP
-        WHERE id=$6
-        RETURNING id,counterparty_type,counterparty_id,date::text AS date,amount,comment
-      `, [data.counterpartyType, data.counterpartyId, data.date, data.amount, data.comment, id], client);
+        SET counterparty_type=$1, counterparty_id=$2, direction=$3, date=$4, amount=$5, comment=$6, updated_at=CURRENT_TIMESTAMP
+        WHERE id=$7
+        RETURNING id,counterparty_type,counterparty_id,direction,date::text AS date,amount,comment,transaction_id
+      `, [data.counterpartyType, data.counterpartyId, data.direction, data.date, data.amount, data.comment, id], client);
+      if (isCash) {
+        row.transaction_id = await upsertOpeningCashTransaction(row, {
+          accountId: data.counterpartyId,
+          amount: data.amount,
+          date: data.date,
+          comment: data.comment,
+        }, client);
+      }
       await logOperation(client, {
         action: 'opening_balance_updated',
         entity_type: 'opening_balance',
@@ -6312,16 +6433,17 @@ app.put('/api/opening-balances/:id', async (req, res) => {
         entity_label: `Начальный остаток: ${counterparty.name}`,
         amount: data.amount,
         currency: 'USD',
-        description: 'Изменён начальный остаток',
+        description: `Изменён: ${openingBalanceDescription(data.counterpartyType, data.direction).toLowerCase()}`,
         meta: {
           before: {
             counterparty_type: current.counterparty_type,
             counterparty_id: +current.counterparty_id,
+            direction: current.direction,
             date: current.date instanceof Date ? current.date.toISOString().slice(0, 10) : current.date,
             amount: ledgerNumber(current.amount),
             comment: current.comment,
           },
-          after: { counterparty_type: data.counterpartyType, counterparty_id: data.counterpartyId, date: data.date, amount: data.amount, comment: data.comment },
+          after: { counterparty_type: data.counterpartyType, counterparty_id: data.counterpartyId, direction: data.direction, date: data.date, amount: data.amount, comment: data.comment },
           paid,
         },
       });
@@ -6342,6 +6464,10 @@ app.delete('/api/opening-balances/:id', async (req, res) => {
       if (!current) throw httpError('Начальный остаток не найден', 404);
       const { count } = await getOpeningBalancePaid(id, client);
       if (count > 0) throw httpError('По этому остатку есть оплаты. Сначала отмените их в «Платежах».');
+      if (current.counterparty_type === 'account') {
+        await assertCashNotNegative(+current.counterparty_id, -ledgerNumber(current.amount), client);
+        if (current.transaction_id) await query('DELETE FROM transactions WHERE id=$1', [+current.transaction_id], client);
+      }
       await query('DELETE FROM opening_balances WHERE id=$1', [id], client);
       await logOperation(client, {
         action: 'opening_balance_deleted',
@@ -6350,8 +6476,8 @@ app.delete('/api/opening-balances/:id', async (req, res) => {
         entity_label: 'Начальный остаток',
         amount: ledgerNumber(current.amount),
         currency: 'USD',
-        description: 'Удалён начальный остаток',
-        meta: { counterparty_type: current.counterparty_type, counterparty_id: +current.counterparty_id },
+        description: `Удалён: ${openingBalanceDescription(current.counterparty_type, current.direction).toLowerCase()}`,
+        meta: { counterparty_type: current.counterparty_type, counterparty_id: +current.counterparty_id, direction: current.direction },
       });
     });
     res.json({ success: true });
@@ -7299,14 +7425,16 @@ app.get('/api/audit', async (req, res) => {
   const ownerCapitalTotal = ownerContributionTotal - ownerWithdrawalTotal;
   const openingBalancesRow = await get(`
     SELECT
-      COALESCE(SUM(amount::numeric) FILTER (WHERE counterparty_type='client'),0) AS client_total,
+      COALESCE(SUM(amount::numeric) FILTER (WHERE counterparty_type='client' AND direction='receivable'),0) AS client_total,
+      COALESCE(SUM(amount::numeric) FILTER (WHERE counterparty_type='client' AND direction='payable'),0) AS client_advance_total,
       COALESCE(SUM(amount::numeric) FILTER (WHERE counterparty_type='supplier'),0) AS supplier_total
     FROM opening_balances
   `);
   const openingClientTotal = +(openingBalancesRow?.client_total || 0);
+  const openingClientAdvanceTotal = +(openingBalancesRow?.client_advance_total || 0);
   const openingSupplierTotal = +(openingBalancesRow?.supplier_total || 0);
-  // Opening debts are starting capital, not profit: receivables add to it, payables reduce it.
-  const openingBalancesNet = openingClientTotal - openingSupplierTotal;
+  // Opening debts are starting capital, not profit: receivables add to it, payables and advances reduce it.
+  const openingBalancesNet = openingClientTotal - openingClientAdvanceTotal - openingSupplierTotal;
   const supplierBySuppliers = await get(`
     WITH ${activePaymentAllocationsCte()},
     receipt_totals AS (
@@ -7391,6 +7519,7 @@ app.get('/api/audit', async (req, res) => {
   res.json({
     opening_balances: {
       client_total: ledgerNumber(openingClientTotal),
+      client_advance_total: ledgerNumber(openingClientAdvanceTotal),
       supplier_total: ledgerNumber(openingSupplierTotal),
       net: ledgerNumber(openingBalancesNet),
     },
