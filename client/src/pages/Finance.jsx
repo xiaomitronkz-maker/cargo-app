@@ -124,8 +124,10 @@ export default function Finance() {
   const baseAssets = cash + receivable
   const assets = baseAssets + inventoryAsset
   const liabilities = payable
-  const control = assets - manualBalanceAdjustments - liabilities - profit - ownerCapital
-  const legacyControl = baseAssets - liabilities - profit - ownerCapital
+  // Opening debts and advances are starting capital, like owner capital.
+  const openingNet = toNumber(audit?.opening_balances?.net)
+  const control = assets - manualBalanceAdjustments - liabilities - profit - ownerCapital - openingNet
+  const legacyControl = baseAssets - liabilities - profit - ownerCapital - openingNet
   const isOk = Math.abs(control) < 0.01
 
   return (
@@ -156,7 +158,7 @@ export default function Finance() {
       <div className={`alert ${isOk ? 'alert-success' : 'alert-error'}`} style={{ marginBottom: 20 }}>
         {isOk ? 'Баланс сошелся' : `Ошибка баланса: ${fmt(control)}`}
         <div style={{ marginTop: 8 }}>
-          деньги + дебиторка: {fmt(baseAssets)} · товарный актив: {fmt(inventoryAsset)} · ручные балансировочные корректировки: {fmt(manualBalanceAdjustments)} · обязательства: {fmt(liabilities)} · поставщики: {fmt(supplierPayable)} · авансы клиентов: {fmt(clientAdvances)} · прибыль: {fmt(profit)} · капитал владельца: {fmt(ownerCapital)}
+          деньги + дебиторка: {fmt(baseAssets)} · товарный актив: {fmt(inventoryAsset)} · ручные балансировочные корректировки: {fmt(manualBalanceAdjustments)} · обязательства: {fmt(liabilities)} · поставщики: {fmt(supplierPayable)} · авансы клиентов: {fmt(clientAdvances)} · прибыль: {fmt(profit)} · капитал владельца: {fmt(ownerCapital)} · начальные остатки долгов: {fmt(openingNet)}
         </div>
         <div style={{ marginTop: 6 }}>
           Старая формула без товарного актива: {fmt(legacyControl)}
