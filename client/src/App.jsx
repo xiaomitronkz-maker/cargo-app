@@ -20,6 +20,7 @@ import Accounts from './pages/Accounts'
 import Transactions from './pages/Transactions'
 import Expenses from './pages/Expenses'
 import Ledger from './pages/Ledger'
+import OpeningBalances from './pages/OpeningBalances'
 import Audit from './pages/Audit'
 import OperationLogs from './pages/OperationLogs'
 import Analytics from './pages/Analytics'
@@ -135,6 +136,7 @@ export default function App() {
           <Route path="money-assets" element={<MoneyAssets />} />
           <Route path="liabilities" element={<Liabilities />} />
           <Route path="debts" element={<Debts />} />
+          <Route path="opening-balances" element={<OpeningBalances />} />
           <Route path="payments" element={<Payments />} />
           <Route path="finance" element={<Finance />} />
           <Route path="accounts" element={<Accounts />} />

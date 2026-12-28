@@ -91,8 +91,10 @@ export default function Dashboard() {
   const auditBridge = audit?.profit_reconciliation?.diagnostic_bridge || {}
   const inventoryAsset = toNumber(auditControl.inventory_asset ?? auditBridge.inventory_cost_gap?.gap)
   const manualBalanceAdjustments = toNumber(auditControl.manual_balance_adjustments ?? auditBridge.manual_balance_adjustments?.net)
-  const control = cash + receivable + inventoryAsset - manualBalanceAdjustments - payable - profit - ownerCapital
-  const legacyControl = cash + receivable - payable - profit - ownerCapital
+  // Opening debts and advances are starting capital, like owner capital.
+  const openingNet = toNumber(audit?.opening_balances?.net)
+  const control = cash + receivable + inventoryAsset - manualBalanceAdjustments - payable - profit - ownerCapital - openingNet
+  const legacyControl = cash + receivable - payable - profit - ownerCapital - openingNet
 
   const latestSales = useMemo(() => [...safeSales].slice(0, 5), [safeSales])
   const latestReceipts = useMemo(() => [...safeReceipts].slice(0, 5), [safeReceipts])
