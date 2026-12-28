@@ -22,6 +22,7 @@
 require('dotenv').config();
 
 const fs = require('fs');
+const { spawnSync } = require('child_process');
 const { Pool } = require('pg');
 
 const TABLES_TO_CLEAR = [
@@ -134,6 +135,14 @@ async function main() {
     }
     if (!args.backup || !fs.existsSync(args.backup) || fs.statSync(args.backup).size === 0) {
       throw new Error('Нужен непустой файл резервной копии в --backup. Ничего не удалено.');
+    }
+    // The backup must be a pg_dump archive (-Fc) that pg_restore can read, not just any file.
+    const check = spawnSync('pg_restore', ['--list', args.backup], { encoding: 'utf8' });
+    if (check.error || check.status !== 0) {
+      throw new Error('Файл в --backup не читается как копия pg_dump (-Fc). Ничего не удалено.');
+    }
+    if (!/TABLE DATA public (clients|opening_balances|transactions)\b/.test(check.stdout || '')) {
+      throw new Error('В файле копии нет данных таблиц Cargo App. Ничего не удалено.');
     }
 
     const existing = [];

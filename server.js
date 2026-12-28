@@ -2466,6 +2466,17 @@ async function rebalanceAllocationDocument(documentType, documentId, client = po
   }
 }
 
+// Payments lock the counterparty's opening balance row, so an edit or delete of that
+// opening balance waits for the payment (and the other way round) instead of racing it.
+async function lockOpeningBalances(counterpartyType, counterpartyId, client) {
+  if (!['client', 'supplier'].includes(counterpartyType)) return;
+  await query(
+    'SELECT id FROM opening_balances WHERE counterparty_type=$1 AND counterparty_id=$2 FOR UPDATE',
+    [counterpartyType, +counterpartyId],
+    client
+  );
+}
+
 async function getSupplierOpenDebtDocuments(supplierId, client = pool, excludePaymentId = null) {
   const rows = await all(`
     WITH ${activePaymentAllocationsCte()},
@@ -2523,7 +2534,7 @@ async function getSupplierOpenDebtDocuments(supplierId, client = pool, excludePa
     SELECT document_id, document_type, date, created_at, total, paid, remaining
     FROM open_documents
     WHERE remaining > 0
-    ORDER BY date ASC NULLS LAST, type_order ASC, created_at ASC NULLS LAST, document_id ASC
+    ORDER BY type_order ASC, date ASC NULLS LAST, created_at ASC NULLS LAST, document_id ASC
   `, [supplierId, excludePaymentId], client);
 
   return rows.map((row) => ({
@@ -2601,7 +2612,7 @@ async function getClientOpenDebtDocuments(clientId, client = pool, excludePaymen
     SELECT document_type, document_id, anchor_sale_id, date, created_at, total, paid, remaining
     FROM open_documents
     WHERE remaining > 0
-    ORDER BY date ASC NULLS LAST, type_order ASC, created_at ASC NULLS LAST, document_id ASC
+    ORDER BY type_order ASC, date ASC NULLS LAST, created_at ASC NULLS LAST, document_id ASC
   `, [clientId, excludePaymentId], client);
 
   return rows.map((row) => ({
@@ -3811,6 +3822,8 @@ app.put('/api/clients/:id', async (req, res) => {
 });
 
 app.delete('/api/clients/:id', async (req, res) => {
+  const opening = await get("SELECT id FROM opening_balances WHERE counterparty_type='client' AND counterparty_id=$1", [+req.params.id]);
+  if (opening) return res.status(400).json({ error: 'У клиента есть начальный остаток. Сначала удалите его на странице «Начальные остатки».' });
   const client = await get('SELECT name FROM clients WHERE id=$1', [+req.params.id]);
   await query('DELETE FROM clients WHERE id=$1', [+req.params.id]);
   await logOperation({
@@ -3928,6 +3941,8 @@ app.put('/api/suppliers/:id', async (req, res) => {
 app.delete('/api/suppliers/:id', async (req, res) => {
   const used = await get('SELECT id FROM purchases WHERE supplier_id=$1 LIMIT 1', [+req.params.id]);
   if (used) return res.status(400).json({ error: 'Поставщик используется в приходах' });
+  const opening = await get("SELECT id FROM opening_balances WHERE counterparty_type='supplier' AND counterparty_id=$1", [+req.params.id]);
+  if (opening) return res.status(400).json({ error: 'У поставщика есть начальный остаток. Сначала удалите его на странице «Начальные остатки».' });
   const supplier = await get('SELECT name FROM suppliers WHERE id=$1', [+req.params.id]);
   await query('DELETE FROM suppliers WHERE id=$1', [+req.params.id]);
   await logOperation({
@@ -5739,6 +5754,7 @@ app.post('/api/debts/pay', async (req, res) => {
         if (!supplier) throw httpError('Поставщик не найден', 404);
       }
 
+      await lockOpeningBalances(entityType, entityId, client);
       const documents = entityType === 'supplier'
         ? await getSupplierOpenDebtDocuments(entityId, client)
         : await getClientOpenDebtDocuments(entityId, client);
@@ -6629,6 +6645,7 @@ app.put('/api/payments/:id', async (req, res) => {
         if (!counterparty) throw new Error(isSupplier ? 'Поставщик для платежа не найден' : 'Клиент для платежа не найден');
 
         const oldAllocations = await all('SELECT document_type,document_id FROM payment_allocations WHERE payment_id=$1', [paymentId], client);
+        await lockOpeningBalances(payment.entity_type, +payment.entity_id, client);
         const documents = isSupplier
           ? await getSupplierOpenDebtDocuments(+payment.entity_id, client, paymentId)
           : await getClientOpenDebtDocuments(+payment.entity_id, client, paymentId);
